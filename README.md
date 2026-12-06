@@ -1,52 +1,117 @@
-# MongoPi — vérificateur d'exposition MongoDB sans authentification
+# MongoPi
 
-Vérifie, sur une liste de cibles que vous fournissez explicitement, si une instance MongoDB répond sans authentification et, si oui, remonte les bases/collections exposées et une estimation du nombre de documents — comme preuve à joindre à un rapport de pentest. Peut aussi, sur demande explicite (`--dump`), écrire un échantillon borné des documents d'une cible déjà confirmée exposée, après sélection des collections via un petit sélecteur interactif.
-*Checks a list of explicitly provided targets for MongoDB instances answering without authentication, and reports exposed databases/collections with an approximate document count. Can also, on explicit request (`--dump`), write a bounded sample of documents from an already-confirmed exposed target, after picking the collections through a small interactive selector.*
+MongoDB no-auth exposure checker for authorized pentest labs. Needs
+`pymongo`; `pyfiglet` and `PySocks` are optional (banner and `--proxy`
+fallback without them).
 
-> **Usage autorisé uniquement, labs de pentest.** Pas de scan internet ni de découverte automatique : seules les cibles listées via `--targets`/`--targets-file` sont jamais contactées, et `--authorized` doit être passé explicitement pour confirmer l'autorisation avant toute connexion.
+> **Authorized use only, pentest labs.** No internet-wide scan or
+> auto-discovery mode: only the hosts you list via `--targets`/
+> `--targets-file` are ever contacted, and `--authorized` must be passed
+> explicitly to confirm authorization before any connection.
 
-## Portée, par construction
-- Aucun mode de scan automatique/internet : uniquement les hôtes que vous listez.
-- `--authorized` est **obligatoire** pour se connecter — un garde-fou volontaire, pas un simple avertissement.
-- Rapporte l'exposition (authentification requise ou non, noms de bases/collections, nombre approximatif de documents).
-- Le téléchargement n'est jamais automatique : il faut passer `--dump` explicitement, et même alors uniquement sur des cibles déjà confirmées **sans** authentification (jamais via une cible qui en exige une). Sur un terminal, `--dump` ouvre un sélecteur numéroté (liste des `base.collection`, bascule par numéro, `a`=tout, `n`=aucun, `s`=valider, `x`=ignorer cette cible) pour choisir précisément quoi récupérer ; `--dump-all` passe ce sélecteur et récupère tout, utile en mode scripté/batch. L'échantillon est borné par `--dump-limit` (documents/collection) et `--dump-max-bytes` (total toutes cibles), et n'écrit jamais ailleurs que sous `--dump-dir`.
-- `--proxy` route tout le trafic vers **un seul** proxy configuré (SOCKS5/SOCKS4/HTTP — ex. un jump host ou une passerelle VPN de la mission), sans liste ni rotation : ce n'est pas un outil de dissimulation d'origine.
+## What it does
 
-## Usage
-```bash
-pip install -r requirements.txt
-python3 mongopi.py --targets 10.0.0.5,10.0.0.6:27018 --authorized
-python3 mongopi.py --targets-file cibles.txt --authorized --json-report rapport.json
-python3 mongopi.py --targets mongo.lab.local --authorized --proxy socks5://127.0.0.1:1080
-python3 mongopi.py --targets 10.0.0.5 --authorized --dump
-python3 mongopi.py --targets-file cibles.txt --authorized --dump --dump-all --dump-dir ./loot
-```
+Checks a list of explicitly provided targets for a MongoDB instance
+answering without authentication, and reports exposed databases/
+collections with an approximate document count — evidence to attach to a
+pentest report.
 
-## Options
-| Option | Rôle |
-|---|---|
-| `--targets` | Liste `host[:port]` séparée par des virgules |
-| `--targets-file` | Fichier avec un `host[:port]` par ligne (`#` pour les commentaires) |
-| `--port` | Port par défaut si non précisé (défaut `27017`) |
-| `--timeout-ms` | Timeout de connexion en ms (défaut `6000`) |
-| `--retries` | Tentatives supplémentaires avant de marquer une cible inaccessible |
-| `--workers` | Connexions concurrentes (défaut `5`) |
-| `--include-system-dbs` | Inclut aussi `admin`/`local`/`config` dans l'énumération |
-| `--tls` | Se connecte en TLS |
-| `--tls-insecure` | Avec `--tls` : ignore la validation du certificat (certificats auto-signés de lab) |
-| `--proxy` | Route via un unique proxy `socks5://`, `socks4://` ou `http://` |
-| `--json-report` | Écrit le rapport complet en JSON à ce chemin |
-| `--authorized` | **Obligatoire** : confirme l'autorisation explicite sur chaque cible listée |
-| `--dump` | Écrit un échantillon borné des documents des cibles exposées (sans auth) sous `--dump-dir` ; ouvre un sélecteur interactif de collections sur un terminal |
-| `--dump-all` | Avec `--dump` : passe le sélecteur, récupère toutes les collections de toutes les cibles exposées |
-| `--dump-dir` | Dossier de sortie du dump (défaut : `mongopi-dump-<horodatage UTC>`) |
-| `--dump-limit` | Documents max par collection à dumper (défaut `20`) |
-| `--dump-max-bytes` | Plafond total d'octets écrits, partagé entre toutes les cibles (défaut `10 000 000`) |
+- No automatic/internet scan mode: only the hosts you list.
+- `--authorized` is **required** to connect — a deliberate speed bump, not
+  just a warning.
+- Downloading is never automatic: it needs `--dump` explicitly, and even
+  then only against targets already confirmed **without** authentication
+  (never through one that requires it). On a terminal, `--dump` opens a
+  numbered picker (`db.collection` list, toggle by number, `a`=all,
+  `n`=none, `s`=confirm, `x`=skip this target) to choose exactly what to
+  pull; `--dump-all` skips the picker and dumps everything, useful for
+  scripted/batch runs. The sample is bounded by `--dump-limit`
+  (docs/collection) and `--dump-max-bytes` (total across all targets), and
+  never writes outside `--dump-dir`.
+- `--proxy` routes all traffic through **one** configured proxy (SOCKS5/
+  SOCKS4/HTTP — e.g. an engagement jump host or VPN gateway), no list, no
+  rotation: not an origin-hiding tool.
+- Everything printed that comes from the remote server (version string,
+  database/collection names, error text) is stripped of control
+  characters, so a hostile/compromised target cannot inject terminal
+  escape sequences.
 
-## Dépendances
+## Requirements
+
 ```
 pymongo>=4.6
 pyfiglet>=1.0
 PySocks>=1.7
 ```
-`pyfiglet` et `PySocks` sont optionnels à l'exécution (bannière et `--proxy` de secours sans eux) mais listés pour une installation sans surprise.
+
+## Usage
+
+```sh
+pip install -r requirements.txt
+
+# Scan a comma-separated list of targets
+python3 mongopi.py --targets 10.0.0.5,10.0.0.6:27018 --authorized
+
+# Scan from a file, write the full report as JSON
+python3 mongopi.py --targets-file targets.txt --authorized --json-report report.json
+
+# Through a single proxy (jump host/VPN gateway)
+python3 mongopi.py --targets mongo.lab.local --authorized --proxy socks5://127.0.0.1:1080
+
+# Scan then dump a bounded sample from exposed (no-auth) targets, with the interactive picker
+python3 mongopi.py --targets 10.0.0.5 --authorized --dump
+
+# Same, but non-interactive: dump everything into a given folder
+python3 mongopi.py --targets-file targets.txt --authorized --dump --dump-all --dump-dir ./loot
+```
+
+## Options
+
+```
+options:
+  -h, --help            show this help message and exit
+  --targets TARGETS     Comma-separated host[:port] list
+  --targets-file TARGETS_FILE
+                        File with one host[:port] per line
+  --port PORT           Default port (default 27017)
+  --timeout-ms TIMEOUT_MS
+                        Connection timeout in ms
+  --retries RETRIES     Extra connection attempts before marking unreachable
+  --workers WORKERS     Concurrent connections
+  --include-system-dbs  Also enumerate admin/local/config
+  --json-report JSON_REPORT
+                        Write full JSON results to this path
+  --tls                 Connect using TLS (try this if you get 'No servers
+                        found yet')
+  --tls-insecure        With --tls: skip certificate validation (lab self-
+                        signed certs)
+  --proxy PROXY         Route through ONE proxy (jump host/VPN gateway):
+                        socks5://[user:pass@]host:port, socks4://host:port, or
+                        http://host:port. Not a list - single proxy only.
+  --authorized          Required: confirms you have explicit authorization to
+                        test every listed target
+  --dump                Write a bounded sample of documents from exposed (no-
+                        auth) targets to --dump-dir (opens an interactive
+                        collection picker on a terminal; see --dump-all)
+  --dump-all            With --dump: skip the interactive collection picker
+                        and dump every collection of every exposed target
+  --dump-dir DUMP_DIR   Directory to write dumps into (default: mongopi-
+                        dump-<UTC timestamp>)
+  --dump-limit DUMP_LIMIT
+                        Max documents per collection to dump (default 20)
+  --dump-max-bytes DUMP_MAX_BYTES
+                        Total byte cap across all dumped files, shared across
+                        targets (default 10,000,000)
+```
+
+## Notes
+
+- `--tls-insecure` (with `--tls`) skips certificate validation. Only use it
+  against your own lab hosts with a self-signed certificate.
+- `buildInfo` (used to read the version string) does not require auth on
+  most MongoDB builds, so a version can show up even behind authentication.
+
+## License
+
+All rights reserved. © 2026 London088. Source is published for review and
+transparency; no license to use, copy, modify or redistribute is granted.
