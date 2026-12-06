@@ -7,9 +7,17 @@ Scope by design:
   - No internet-wide / auto-discovery scanning mode.
   - Requires --authorized to actually connect (a deliberate speed bump).
   - Reports EXPOSURE (auth required or not, db/collection names, doc counts)
-    as evidence for a pentest report. It does NOT bulk-download documents -
-    use a targeted follow-up query yourself if you need a specific sample
-    for your writeup.
+    as evidence for a pentest report.
+  - Optional --dump writes a bounded SAMPLE of documents per collection to
+    a dedicated, timestamped local folder (one JSON file per collection),
+    for exposed (no-auth) databases only - never through an auth-required
+    target. It is capped by --dump-limit (docs/collection) and
+    --dump-max-bytes (total written), and only ever writes inside
+    --dump-dir: no path from a remote db/collection name can escape it.
+    On a terminal, --dump opens an interactive numbered picker (same
+    toggle-by-number style as iscsicsi's file browser) so you choose which
+    db.collection entries to pull per exposed target; --dump-all skips the
+    picker and dumps every collection of every exposed target.
   - Optional --proxy routes through exactly ONE configured SOCKS5/SOCKS4/HTTP
     proxy (e.g. an engagement jump host or VPN gateway) - not a rotating
     proxy list. This tool intentionally has no multi-proxy rotation, since
@@ -20,8 +28,10 @@ Scope by design:
 import argparse
 import concurrent.futures
 import json
+import re
 import socket
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -31,6 +41,11 @@ try:
     from pymongo.errors import OperationFailure, PyMongoError
 except ImportError:
     sys.exit("Missing dependency: pip install -r requirements.txt")
+
+try:
+    from bson import json_util
+except ImportError:
+    json_util = None
 
 try:
     import pyfiglet
@@ -50,13 +65,6 @@ BOLD = "\033[1m"
 RED = "\033[38;5;196m"
 YELLOW = "\033[38;5;220m"
 GREY = "\033[38;5;244m"
-
-def clean(s) -> str:
-    """Neutralise control characters (ANSI escapes...) from server-controlled
-    data (version string, db/collection names, error text) before it reaches
-    the terminal or a JSON report."""
-    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in str(s))
-
 
 DEFAULT_PORT = 27017
 DEFAULT_TIMEOUT_MS = 6000
@@ -109,6 +117,13 @@ def configure_proxy(proxy_url: str) -> str:
     )
     socket.socket = _ProxiedSocket
     return f"{PROXY_SCHEMES[scheme]} {parsed.hostname}:{parsed.port}"
+
+
+def clean(s) -> str:
+    """Neutralise control characters (ANSI escapes...) from server-controlled
+    data (version string, db/collection names, error text) before it reaches
+    the terminal or a JSON report."""
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in str(s))
 
 
 def banner() -> str:
@@ -171,6 +186,152 @@ def load_targets(args) -> list:
     return unique
 
 
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def sanitize_name(raw: str, fallback: str = "_") -> str:
+    """Turns a remote-controlled string (host, db or collection name) into a
+    safe path component: no separators, no leading dots (hidden file /
+    traversal), bounded length."""
+    cleaned = _SAFE_NAME_RE.sub("_", raw or "").strip("._")
+    if not cleaned:
+        cleaned = fallback
+    return cleaned[:120]
+
+
+class DumpBudget:
+    """Shared, thread-safe cap on total bytes written across every worker,
+    so --dump-max-bytes is a real ceiling even with --workers > 1."""
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = max_bytes
+        self.used = 0
+        self.lock = threading.Lock()
+        self.exhausted_announced = False
+
+    def reserve(self, n: int) -> bool:
+        with self.lock:
+            if self.used + n > self.max_bytes:
+                return False
+            self.used += n
+            return True
+
+    def announce_exhausted_once(self) -> bool:
+        with self.lock:
+            if self.exhausted_announced:
+                return False
+            self.exhausted_announced = True
+            return True
+
+
+def dump_collection(db, db_name: str, coll_name: str, dest_dir: Path, dump_root: Path,
+                     limit: int, budget: "DumpBudget") -> str | None:
+    """Writes up to `limit` sample documents from one collection to a JSON
+    file under dest_dir. dest_dir must already be confined under dump_root
+    by the caller. Returns a short status string, or None if skipped."""
+    safe_coll = sanitize_name(coll_name, fallback="collection")
+    dest_file = (dest_dir / f"{safe_coll}.json").resolve()
+    root = dump_root.resolve()
+    if root not in dest_file.parents:
+        return f"refused (path escape): {clean(coll_name)}"
+
+    try:
+        cursor = db[coll_name].find().limit(max(0, limit))
+        docs = list(cursor)
+    except PyMongoError as e:
+        return f"error reading {clean(coll_name)}: {clean(e)}"
+
+    if json_util is not None:
+        payload = json_util.dumps(docs, indent=2)
+    else:
+        payload = json.dumps(docs, indent=2, default=str)
+    data = payload.encode("utf-8")
+
+    if not budget.reserve(len(data)):
+        if budget.announce_exhausted_once():
+            print(f"{YELLOW}--dump-max-bytes reached - skipping further collections{RESET}")
+        return "skipped (byte budget exhausted)"
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_file.write_text(payload, encoding="utf-8")
+    return f"{len(docs)} doc(s) -> {dest_file}"
+
+
+def dump_exposed_target(client: MongoClient, host: str, port: int, db_names: list,
+                         include_system_dbs: bool, dump_root: Path, limit: int,
+                         budget: "DumpBudget", only: set | None = None) -> list:
+    """Dumps a bounded sample of every collection of an already-confirmed
+    no-auth-required target. Only called for auth_required is False.
+    With `only` (a set of (db_name, coll_name) pairs, e.g. from the
+    interactive picker), every other collection is skipped."""
+    target_dir = dump_root / f"{sanitize_name(host, 'host')}_{port}"
+    notes = []
+    for db_name in db_names:
+        if not include_system_dbs and db_name in SYSTEM_DBS:
+            continue
+        safe_db = sanitize_name(db_name, fallback="db")
+        db = client[db_name]
+        try:
+            coll_names = db.list_collection_names()
+        except OperationFailure:
+            notes.append(f"{clean(db_name)}: listCollections denied")
+            continue
+        db_dir = target_dir / safe_db
+        for coll_name in coll_names:
+            if only is not None and (db_name, coll_name) not in only:
+                continue
+            note = dump_collection(db, db_name, coll_name, db_dir, dump_root, limit, budget)
+            if note:
+                notes.append(f"{clean(db_name)}.{clean(coll_name)}: {note}")
+    return notes
+
+
+def select_collections(r: dict) -> list:
+    """Interactive numbered picker over one exposed target's db.collection
+    list: same toggle-by-number style as iscsicsi's browse_and_select file
+    browser (mark with '*', 'a' select all, 'n' select none, 's' confirm,
+    'x' skip this target), so the operator chooses exactly what to pull
+    instead of blindly dumping every collection."""
+    entries = []  # (db_name, coll_name, approx_docs)
+    for db in r["databases"]:
+        for c in db["collections"]:
+            entries.append((db["name"], c["name"], c.get("approx_docs")))
+    if not entries:
+        return []
+
+    target = f"{r['host']}:{r['port']}"
+    selected: set = set()
+    while True:
+        print(f"\n{BOLD}Collections on {target}:{RESET}")
+        for i, (db_name, coll_name, count) in enumerate(entries, 1):
+            mark = "*" if i in selected else " "
+            docs = f"  (~{count} docs)" if count is not None else ""
+            print(f" {mark}{i}. {clean(db_name)}.{clean(coll_name)}{docs}")
+        print(f"  ({len(selected)} selected)  a=all  n=none  s=dump selected  x=skip this target")
+
+        choice = input("> ").strip().lower()
+        if choice == "x":
+            return []
+        if choice == "s":
+            return [(entries[i - 1][0], entries[i - 1][1]) for i in sorted(selected)]
+        if choice == "a":
+            selected = set(range(1, len(entries) + 1))
+            continue
+        if choice == "n":
+            selected.clear()
+            continue
+        nums = re.findall(r"\d+", choice)
+        if not nums:
+            print("Invalid entry.")
+            continue
+        for n in nums:
+            idx = int(n)
+            if 1 <= idx <= len(entries):
+                selected.symmetric_difference_update({idx})
+            else:
+                print(f"Invalid entry: {idx}")
+
+
 def get_version(client: MongoClient):
     """buildInfo does not require auth on most MongoDB builds, even when
     other commands do, so this can often succeed even behind auth."""
@@ -210,57 +371,66 @@ def check_target(host: str, port: int, timeout_ms: int, include_system_dbs: bool
             client_kwargs["tlsAllowInvalidCertificates"] = True
 
     client = None
-    last_error = None
-    for attempt in range(retries + 1):
-        try:
-            client = MongoClient(host, port, **client_kwargs)
-            client.admin.command("ping")
-            last_error = None
-            break
-        except OperationFailure:
-            # Server answered the Mongo wire protocol but rejected the
-            # command for auth reasons - that IS a positive MongoDB
-            # detection, just an auth-protected one.
-            result["status"] = "reachable"
-            result["mongodb_detected"] = True
-            result["auth_required"] = True
-            result["version"] = get_version(client)
-            return result
-        except PyMongoError as e:
-            last_error = e
-            continue
-
-    if last_error is not None:
-        result["error"] = f"{type(last_error).__name__}: {last_error}"
-        return result
-
-    result["status"] = "reachable"
-    result["mongodb_detected"] = True
-    result["version"] = get_version(client)
     try:
-        db_names = client.list_database_names()
-        result["auth_required"] = False
-    except OperationFailure:
-        result["auth_required"] = True
-        return result
+        last_error = None
+        for attempt in range(retries + 1):
+            if client is not None:
+                client.close()
+            try:
+                client = MongoClient(host, port, **client_kwargs)
+                client.admin.command("ping")
+                last_error = None
+                break
+            except OperationFailure:
+                # Server answered the Mongo wire protocol but rejected the
+                # command for auth reasons - that IS a positive MongoDB
+                # detection, just an auth-protected one.
+                result["status"] = "reachable"
+                result["mongodb_detected"] = True
+                result["auth_required"] = True
+                result["version"] = get_version(client)
+                return result
+            except PyMongoError as e:
+                last_error = e
+                continue
 
-    for db_name in db_names:
-        if not include_system_dbs and db_name in SYSTEM_DBS:
-            continue
-        db_info = {"name": db_name, "collections": []}
+        if last_error is not None:
+            result["error"] = f"{type(last_error).__name__}: {last_error}"
+            return result
+
+        result["status"] = "reachable"
+        result["mongodb_detected"] = True
+        result["version"] = get_version(client)
         try:
-            db = client[db_name]
-            for coll_name in db.list_collection_names():
-                try:
-                    count = db[coll_name].estimated_document_count()
-                except PyMongoError:
-                    count = None
-                db_info["collections"].append({"name": coll_name, "approx_docs": count})
+            db_names = client.list_database_names()
+            result["auth_required"] = False
         except OperationFailure:
-            db_info["error"] = "listCollections denied"
-        result["databases"].append(db_info)
+            result["auth_required"] = True
+            return result
 
-    return result
+        for db_name in db_names:
+            if not include_system_dbs and db_name in SYSTEM_DBS:
+                continue
+            db_info = {"name": db_name, "collections": []}
+            try:
+                db = client[db_name]
+                for coll_name in db.list_collection_names():
+                    try:
+                        count = db[coll_name].estimated_document_count()
+                    except PyMongoError:
+                        count = None
+                    db_info["collections"].append({"name": coll_name, "approx_docs": count})
+            except OperationFailure:
+                db_info["error"] = "listCollections denied"
+            result["databases"].append(db_info)
+
+        return result
+    finally:
+        # Each scanned target keeps a MongoClient (monitor thread + sockets)
+        # alive until closed - with --workers scanning a long --targets-file,
+        # never closing this would leak one per target for the run's lifetime.
+        if client is not None:
+            client.close()
 
 
 def unreachable_hint(error: str) -> str:
@@ -324,6 +494,35 @@ def main():
         required=True,
         help="Required: confirms you have explicit authorization to test every listed target",
     )
+    parser.add_argument(
+        "--dump",
+        action="store_true",
+        help="Write a bounded sample of documents from exposed (no-auth) targets to --dump-dir "
+             "(opens an interactive collection picker on a terminal; see --dump-all)",
+    )
+    parser.add_argument(
+        "--dump-all",
+        action="store_true",
+        help="With --dump: skip the interactive collection picker and dump every collection "
+             "of every exposed target",
+    )
+    parser.add_argument(
+        "--dump-dir",
+        default=None,
+        help="Directory to write dumps into (default: mongopi-dump-<UTC timestamp>)",
+    )
+    parser.add_argument(
+        "--dump-limit",
+        type=int,
+        default=20,
+        help="Max documents per collection to dump (default 20)",
+    )
+    parser.add_argument(
+        "--dump-max-bytes",
+        type=int,
+        default=10_000_000,
+        help="Total byte cap across all dumped files, shared across targets (default 10,000,000)",
+    )
     args = parser.parse_args()
 
     print(banner())
@@ -373,6 +572,59 @@ def main():
         }
         Path(args.json_report).write_text(json.dumps(report, indent=2, default=str))
         print(f"\nJSON report written to {args.json_report}")
+
+    if args.dump:
+        if not exposed:
+            print(f"\n{GREY}--dump requested but no exposed (no-auth) targets were found - nothing to dump{RESET}")
+        else:
+            dump_root = Path(args.dump_dir) if args.dump_dir else Path(
+                f"mongopi-dump-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
+            )
+            dump_root.mkdir(parents=True, exist_ok=True)
+            budget = DumpBudget(args.dump_max_bytes)
+            print(f"\n{BOLD}Dumping {len(exposed)} exposed target(s) to {dump_root}{RESET}")
+
+            interactive = sys.stdin.isatty() and not args.dump_all
+            if not interactive:
+                reason = "--dump-all" if args.dump_all else "no interactive terminal"
+                print(f"{GREY}({reason}: dumping every collection of every exposed target){RESET}")
+
+            client_kwargs = dict(
+                serverSelectionTimeoutMS=args.timeout_ms,
+                connectTimeoutMS=args.timeout_ms,
+                socketTimeoutMS=args.timeout_ms,
+                directConnection=True,
+            )
+            if args.tls:
+                client_kwargs["tls"] = True
+                if args.tls_insecure:
+                    client_kwargs["tlsAllowInvalidCertificates"] = True
+
+            for r in exposed:
+                host, port = r["host"], r["port"]
+                db_names = [db["name"] for db in r["databases"]]
+                only = None
+                if interactive:
+                    picks = select_collections(r)
+                    if not picks:
+                        print(f"  {GREY}{host}:{port}: nothing selected - skipped{RESET}")
+                        continue
+                    only = set(picks)
+                client = None
+                try:
+                    client = MongoClient(host, port, **client_kwargs)
+                    notes = dump_exposed_target(
+                        client, host, port, db_names, args.include_system_dbs, dump_root,
+                        args.dump_limit, budget, only=only,
+                    )
+                except PyMongoError as e:
+                    notes = [f"dump connection failed: {clean(e)}"]
+                finally:
+                    if client is not None:
+                        client.close()
+                print(f"  {host}:{port}:")
+                for note in notes:
+                    print(f"    {note}")
 
 
 if __name__ == "__main__":
