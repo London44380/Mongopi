@@ -9,6 +9,8 @@ fallback without them).
 > `--targets-file` are ever contacted, and `--authorized` must be passed
 > explicitly to confirm authorization before any connection.
 
+![Demo: scan of two closed local ports, then --dump with nothing exposed](docs/demo.gif)
+
 ## What it does
 
 Checks a list of explicitly provided targets for a MongoDB instance

@@ -1,0 +1,17 @@
+[38;5;34m[1m_|      _|    _|_|    _|      _|    _|_|_|    _|_|    _|_|_|    _|_|_|  [0m
+[38;5;34m[1m_|_|  _|_|  _|    _|  _|_|    _|  _|        _|    _|  _|    _|    _|    [0m
+[38;5;30m[1m_|  _|  _|  _|    _|  _|  _|  _|  _|  _|_|  _|    _|  _|_|_|      _|    [0m
+[38;5;30m[1m_|      _|  _|    _|  _|    _|_|  _|    _|  _|    _|  _|          _|    [0m
+[38;5;27m[1m_|      _|    _|_|    _|      _|    _|_|_|    _|_|    _|        _|_|_|  [0m
+[38;5;27m MongoDB no-auth exposure checker — authorized lab use only [0m
+
+[38;5;27mScanning 2 authorized target(s)...[0m
+
+  [38;5;244m127.0.0.1:27017               [0m [38;5;244munreachable (ServerSelectionTimeoutError: 127.0.0.1:27017: [Errno 111] Connection refused (configured timeouts: socketTimeoutMS: 600.0ms, connectTimeoutMS: 600.0ms), Timeout: 0.6s, Topology Description: <TopologyDescription id: 6b15787c864cadf2df1d5b5c, topology_type: Single, servers: [<ServerDescription ('127.0.0.1', 27017) server_type: Unknown, rtt: None, error=AutoReconnect('127.0.0.1:27017: [Errno 111] Connection refused (configured timeouts: socketTimeoutMS: 600.0ms, connectTimeoutMS: 600.0ms)')>]>)[0m
+      [38;5;220mhint: port closed / nothing listening[0m
+  [38;5;244m127.0.0.1:27018               [0m [38;5;244munreachable (ServerSelectionTimeoutError: 127.0.0.1:27018: [Errno 111] Connection refused (configured timeouts: socketTimeoutMS: 600.0ms, connectTimeoutMS: 600.0ms), Timeout: 0.6s, Topology Description: <TopologyDescription id: 6b15787c864cadf2df1d5b5d, topology_type: Single, servers: [<ServerDescription ('127.0.0.1', 27018) server_type: Unknown, rtt: None, error=AutoReconnect('127.0.0.1:27018: [Errno 111] Connection refused (configured timeouts: socketTimeoutMS: 600.0ms, connectTimeoutMS: 600.0ms)')>]>)[0m
+      [38;5;220mhint: port closed / nothing listening[0m
+
+[1mSummary:[0m 2 scanned, [38;5;27m0 MongoDB detected[0m, [38;5;34m0 auth-protected[0m, [38;5;196m0 exposed (no auth)[0m, [38;5;244m2 unreachable[0m
+
+[38;5;244m--dump requested but no exposed (no-auth) targets were found - nothing to dump[0m
